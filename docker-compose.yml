@@ -1,0 +1,54 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: eventsphere-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: eventsphere
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: eventsphere_pg_password
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./backend/src/db/schema.sql:/docker-entrypoint-initdb.d/01_schema.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d eventsphere"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  optimizer:
+    build:
+      context: ./optimizer
+      dockerfile: Dockerfile
+    container_name: eventsphere-optimizer
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+
+  app:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    container_name: eventsphere-app
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      optimizer:
+        condition: service_started
+    environment:
+      NODE_ENV: production
+      PORT: 5000
+      JWT_SECRET: ${JWT_SECRET:-lpu-eventsphere-production-secret-2026}
+      DATABASE_URL: postgresql://postgres:eventsphere_pg_password@postgres:5432/eventsphere
+      DATABASE_SSL: "false"
+      OPTIMIZER_URL: http://optimizer:8000
+    ports:
+      - "5000:5000"
+    volumes:
+      - ./backend/data:/app/backend/data
+
+volumes:
+  pgdata:

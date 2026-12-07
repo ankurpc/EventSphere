@@ -1,0 +1,199 @@
+import crypto from 'crypto';
+import PDFDocument from 'pdfkit';
+import db from '../db/db.js';
+
+export class DutyService {
+  /**
+   * Verifies attendance and generates immutable duty record with verification hash.
+   */
+  verifyDuty(assignmentId, verifiedHours, coordinatorUserId, notes = '') {
+    const assignment = db.findOne('assignments', a => a.id === assignmentId);
+    if (!assignment) throw new Error(`Assignment not found: ${assignmentId}`);
+
+    const shift = db.findOne('shifts', s => s.id === assignment.shift_id);
+    const role = db.findOne('event_roles', r => r.id === shift.event_role_id);
+    const event = db.findOne('events', e => e.id === role.event_id);
+    const profile = db.findOne('volunteer_profiles', vp => vp.id === assignment.volunteer_profile_id);
+    const user = db.findOne('users', u => u.id === profile.user_id);
+
+    // Cryptographic hash for verification slip
+    const rawData = `${profile.reg_no}-${event.id}-${shift.id}-${verifiedHours}-${new Date().toISOString()}`;
+    const verificationHash = crypto.createHash('sha256').update(rawData).digest('hex');
+
+    // Insert duty record
+    const dutyRecord = db.insert('duty_records', {
+      id: 'duty-' + crypto.randomUUID().substring(0, 8),
+      assignment_id: assignmentId,
+      volunteer_profile_id: profile.id,
+      event_id: event.id,
+      verified_hours: Number(verifiedHours),
+      verification_hash: verificationHash,
+      verified_by: coordinatorUserId,
+      verified_at: new Date().toISOString()
+    });
+
+    // Update volunteer profile cumulative hours & event counts
+    const newTotalHours = (profile.total_verified_hours || 0) + Number(verifiedHours);
+    const newEventCount = (profile.total_events_completed || 0) + 1;
+    db.update('volunteer_profiles', vp => vp.id === profile.id, {
+      total_verified_hours: Number(newTotalHours.toFixed(2)),
+      total_events_completed: newEventCount
+    });
+
+    // Check gamification badges
+    this._checkAndAwardBadges(profile.id, newTotalHours);
+
+    // Update assignment status
+    db.update('assignments', a => a.id === assignmentId, { status: 'CHECKED_OUT' });
+
+    return {
+      duty_record: dutyRecord,
+      verification_hash: verificationHash,
+      new_total_hours: newTotalHours
+    };
+  }
+
+  /**
+   * Generates official LPU Duty Leave (DL) CSV export format.
+   */
+  generateDutyLeaveCSV(eventId) {
+    const event = db.findOne('events', e => e.id === eventId);
+    if (!event) throw new Error(`Event not found: ${eventId}`);
+
+    const duties = db.find('duty_records', d => d.event_id === eventId);
+    const profiles = db.find('volunteer_profiles');
+    const users = db.find('users');
+    const assignments = db.find('assignments');
+    const shifts = db.find('shifts');
+
+    const rows = [
+      ['LOVELY PROFESSIONAL UNIVERSITY - DUTY LEAVE (DL) VERIFICATION MANIFEST'],
+      [`Event: ${event.title}`, `Venue: ${event.venue_name}`, `Date: ${new Date(event.start_date).toLocaleDateString()}`],
+      [''],
+      ['S.No', 'LPU Reg No', 'Student Full Name', 'Department', 'Shift Title', 'Verified Duty Hours', 'Verification Hash', 'Status']
+    ];
+
+    duties.forEach((d, idx) => {
+      const p = profiles.find(prof => prof.id === d.volunteer_profile_id) || {};
+      const u = users.find(usr => usr.id === p.user_id) || {};
+      const asg = assignments.find(a => a.id === d.assignment_id) || {};
+      const s = shifts.find(sh => sh.id === asg.shift_id) || {};
+
+      rows.push([
+        idx + 1,
+        p.reg_no || 'N/A',
+        u.full_name || 'Student',
+        u.department_id || 'SCSE',
+        s.title || 'Event Duty',
+        d.verified_hours,
+        d.verification_hash.substring(0, 16) + '...',
+        'VERIFIED'
+      ]);
+    });
+
+    return rows.map(r => r.map(c => `"${c}"`).join(',')).join('\n');
+  }
+
+  /**
+   * Generates a printable PDF verification slip buffer.
+   */
+  async generateVerificationSlipPDF(dutyRecordId) {
+    return new Promise((resolve, reject) => {
+      try {
+        const duty = db.findOne('duty_records', d => d.id === dutyRecordId);
+        if (!duty) return reject(new Error('Duty record not found'));
+
+        const profile = db.findOne('volunteer_profiles', vp => vp.id === duty.volunteer_profile_id);
+        const user = db.findOne('users', u => u.id === profile.user_id);
+        const event = db.findOne('events', e => e.id === duty.event_id);
+        const asg = db.findOne('assignments', a => a.id === duty.assignment_id);
+        const shift = asg ? db.findOne('shifts', s => s.id === asg.shift_id) : null;
+        const coordinator = db.findOne('users', u => u.id === duty.verified_by);
+
+        const doc = new PDFDocument({ size: 'A4', margin: 40 });
+        const buffers = [];
+
+        doc.on('data', buffers.push.bind(buffers));
+        doc.on('end', () => resolve(Buffer.concat(buffers)));
+
+        // Header
+        doc.fontSize(20).font('Helvetica-Bold').text('LOVELY PROFESSIONAL UNIVERSITY', { align: 'center' });
+        doc.fontSize(12).font('Helvetica').text('EventSphere — Official Duty Leave (DL) Verification Slip', { align: 'center' });
+        doc.moveDown(0.5);
+        doc.fontSize(9).text('Accredited by NAAC A++ | Jalandhar-Delhi G.T. Road, Phagwara, Punjab', { align: 'center' });
+        doc.moveDown();
+        doc.strokeColor('#2563eb').lineWidth(2).moveTo(40, doc.y).lineTo(555, doc.y).stroke();
+        doc.moveDown(1.5);
+
+        // Certificate Details
+        doc.fontSize(14).font('Helvetica-Bold').fillColor('#1e293b').text('VOLUNTEER DUTY CREDENTIAL', { underline: true });
+        doc.moveDown(0.8);
+
+        doc.fontSize(11).font('Helvetica');
+        doc.text(`Student Name: `, { continued: true }).font('Helvetica-Bold').text(user.full_name);
+        doc.font('Helvetica').text(`Registration Number: `, { continued: true }).font('Helvetica-Bold').text(profile.reg_no);
+        doc.font('Helvetica').text(`Department/School: `, { continued: true }).font('Helvetica-Bold').text('School of Computer Science & Engineering (SCSE)');
+        doc.moveDown(0.5);
+
+        doc.font('Helvetica').text(`Event Name: `, { continued: true }).font('Helvetica-Bold').text(event.title);
+        doc.font('Helvetica').text(`Assigned Shift: `, { continued: true }).font('Helvetica-Bold').text(shift ? shift.title : 'Official Workforce Duty');
+        doc.font('Helvetica').text(`Venue: `, { continued: true }).font('Helvetica-Bold').text(event.venue_name);
+        doc.font('Helvetica').text(`Verified Duty Hours: `, { continued: true }).font('Helvetica-Bold').fillColor('#15803d').text(`${duty.verified_hours} Hours`);
+        doc.fillColor('#1e293b');
+        doc.moveDown(1);
+
+        // Verification Box
+        doc.rect(40, doc.y, 515, 60).fillAndStroke('#f8fafc', '#cbd5e1');
+        doc.fillColor('#0f172a').fontSize(9).font('Helvetica-Bold').text('Cryptographic Verification Hash (SHA-256):', 50, doc.y - 50);
+        doc.font('Courier').fontSize(8).text(duty.verification_hash, 50, doc.y - 35);
+        doc.font('Helvetica').fontSize(8).text(`Verified by: ${coordinator ? coordinator.full_name : 'Event Authority'} on ${new Date(duty.verified_at).toLocaleString()}`, 50, doc.y - 20);
+
+        doc.moveDown(3);
+        doc.fontSize(10).font('Helvetica-Oblique').fillColor('#64748b').text(
+          'Note: This document certifies verified duty hours performed on behalf of Lovely Professional University. Valid for submission to Head of Department / UMS DL portal.',
+          40,
+          doc.y
+        );
+
+        doc.end();
+      } catch (err) {
+        reject(err);
+      }
+    });
+  }
+
+  _checkAndAwardBadges(profileId, totalHours) {
+    const badges = db.find('badges');
+    const existing = db.find('volunteer_badges', vb => vb.volunteer_profile_id === profileId);
+    const existingBadgeIds = new Set(existing.map(b => b.badge_id));
+
+    badges.forEach(badge => {
+      if (!existingBadgeIds.has(badge.id) && totalHours >= badge.required_hours) {
+        db.insert('volunteer_badges', {
+          id: 'vb-' + crypto.randomUUID().substring(0, 8),
+          volunteer_profile_id: profileId,
+          badge_id: badge.id,
+          awarded_at: new Date().toISOString()
+        });
+
+        // Send notification
+        const profile = db.findOne('volunteer_profiles', vp => vp.id === profileId);
+        if (profile) {
+          db.insert('notifications', {
+            id: 'notif-' + crypto.randomUUID().substring(0, 8),
+            user_id: profile.user_id,
+            title: `Badge Unlocked: ${badge.name}!`,
+            message: `Congratulations! You unlocked the "${badge.name}" badge for reaching ${badge.required_hours} verified hours.`,
+            type: 'BADGE_AWARDED',
+            link: '/volunteer/passport',
+            is_read: false
+          });
+        }
+      }
+    });
+  }
+}
+
+export const dutyService = new DutyService();
+export default dutyService;
+
