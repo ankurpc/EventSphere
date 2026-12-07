@@ -8,3 +8,12 @@ optimizer/__pycache__/
 backend/.env
 *.bak
 .DS_Store
+.env
+.env.*
+!.env.example
+node_modules/
+venv/
+.venv/
+__pycache__/
+dist/
+build/
